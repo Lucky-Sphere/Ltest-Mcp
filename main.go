@@ -7,10 +7,10 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
-// MCP types
 type MCPRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      any             `json:"id"`
@@ -19,9 +19,9 @@ type MCPRequest struct {
 }
 
 type MCPResponse struct {
-	JSONRPC string `json:"jsonrpc"`
-	ID      any    `json:"id"`
-	Result  any    `json:"result,omitempty"`
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id"`
+	Result  any       `json:"result,omitempty"`
 	Error   *MCPError `json:"error,omitempty"`
 }
 
@@ -47,7 +47,96 @@ type PropertySchema struct {
 	Enum        []string `json:"enum,omitempty"`
 }
 
+type SSESession struct {
+	ID    string
+	ch    chan string
+	done  chan struct{}
+	close sync.Once
+}
+
+var (
+	sessions   = map[string]*SSESession{}
+	sessionsMu sync.Mutex
+	sessionID  int
+)
+
+func newSessionID() string {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	sessionID++
+	return fmt.Sprintf("sess_%d", sessionID)
+}
+
+func registerSession(s *SSESession) {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	sessions[s.ID] = s
+}
+
+func unregisterSession(id string) {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	delete(sessions, id)
+}
+
+func getSession(id string) *SSESession {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	return sessions[id]
+}
+
 func mcpHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		mcpSSEHandler(w, r)
+		return
+	}
+	if r.Method == http.MethodPost {
+		mcpPostHandler(w, r)
+		return
+	}
+	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+}
+
+func mcpSSEHandler(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	sess := &SSESession{
+		ID:   newSessionID(),
+		ch:   make(chan string, 64),
+		done: make(chan struct{}),
+	}
+	registerSession(sess)
+	defer unregisterSession(sess.ID)
+
+	endpoint := fmt.Sprintf("/mcp/message?id=%s", sess.ID)
+	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", endpoint)
+	flusher.Flush()
+
+	notify := r.Context().Done()
+	for {
+		select {
+		case <-notify:
+			return
+		case msg := <-sess.ch:
+			fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg)
+			flusher.Flush()
+		case <-sess.done:
+			return
+		}
+	}
+}
+
+func mcpPostHandler(w http.ResponseWriter, r *http.Request) {
 	var req MCPRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, MCPResponse{
@@ -67,16 +156,29 @@ func mcpHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	resp := handleMCPMethod(req)
+	writeJSON(w, http.StatusOK, resp)
+
+	sessID := r.URL.Query().Get("id")
+	if sessID != "" {
+		if sess := getSession(sessID); sess != nil {
+			data, _ := json.Marshal(resp)
+			select {
+			case sess.ch <- string(data):
+			default:
+			}
+		}
+	}
+}
+
+func handleMCPMethod(req MCPRequest) MCPResponse {
 	switch req.Method {
 	case "tools/list":
 		tools := []MCPTool{
 			{
 				Name:        "get_sales",
 				Description: "List all sales with product and customer details",
-				InputSchema: InputSchema{
-					Type:       "object",
-					Properties: map[string]PropertySchema{},
-				},
+				InputSchema: InputSchema{Type: "object", Properties: map[string]PropertySchema{}},
 			},
 			{
 				Name:        "get_sale",
@@ -91,26 +193,17 @@ func mcpHandler(w http.ResponseWriter, r *http.Request) {
 			{
 				Name:        "get_products",
 				Description: "List all products",
-				InputSchema: InputSchema{
-					Type:       "object",
-					Properties: map[string]PropertySchema{},
-				},
+				InputSchema: InputSchema{Type: "object", Properties: map[string]PropertySchema{}},
 			},
 			{
 				Name:        "get_customers",
 				Description: "List all customers",
-				InputSchema: InputSchema{
-					Type:       "object",
-					Properties: map[string]PropertySchema{},
-				},
+				InputSchema: InputSchema{Type: "object", Properties: map[string]PropertySchema{}},
 			},
 			{
 				Name:        "get_stats",
 				Description: "Get sales statistics and KPIs",
-				InputSchema: InputSchema{
-					Type:       "object",
-					Properties: map[string]PropertySchema{},
-				},
+				InputSchema: InputSchema{Type: "object", Properties: map[string]PropertySchema{}},
 			},
 			{
 				Name:        "create_sale",
@@ -127,11 +220,7 @@ func mcpHandler(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 		}
-		writeJSON(w, http.StatusOK, MCPResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result:  map[string]any{"tools": tools},
-		})
+		return MCPResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": tools}}
 
 	case "tools/call":
 		var params struct {
@@ -139,12 +228,7 @@ func mcpHandler(w http.ResponseWriter, r *http.Request) {
 			Arguments json.RawMessage `json:"arguments"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
-			writeJSON(w, http.StatusOK, MCPResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Error:   &MCPError{Code: -32602, Message: "Invalid params"},
-			})
-			return
+			return MCPResponse{JSONRPC: "2.0", ID: req.ID, Error: &MCPError{Code: -32602, Message: "Invalid params"}}
 		}
 
 		var result any
@@ -157,9 +241,7 @@ func mcpHandler(w http.ResponseWriter, r *http.Request) {
 			result = map[string]any{"sales": details}
 
 		case "get_sale":
-			var args struct {
-				ID int `json:"id"`
-			}
+			var args struct{ ID int `json:"id"` }
 			json.Unmarshal(params.Arguments, &args)
 			found := false
 			for _, s := range sales {
@@ -189,26 +271,12 @@ func mcpHandler(w http.ResponseWriter, r *http.Request) {
 			result = map[string]any{"sale": getSaleDetail(s)}
 
 		default:
-			writeJSON(w, http.StatusOK, MCPResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Error:   &MCPError{Code: -32601, Message: fmt.Sprintf("Tool '%s' not found", params.Name)},
-			})
-			return
+			return MCPResponse{JSONRPC: "2.0", ID: req.ID, Error: &MCPError{Code: -32601, Message: fmt.Sprintf("Tool '%s' not found", params.Name)}}
 		}
-
-		writeJSON(w, http.StatusOK, MCPResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result:  result,
-		})
+		return MCPResponse{JSONRPC: "2.0", ID: req.ID, Result: result}
 
 	default:
-		writeJSON(w, http.StatusOK, MCPResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &MCPError{Code: -32601, Message: fmt.Sprintf("Method '%s' not found", req.Method)},
-		})
+		return MCPResponse{JSONRPC: "2.0", ID: req.ID, Error: &MCPError{Code: -32601, Message: fmt.Sprintf("Method '%s' not found", req.Method)}}
 	}
 }
 
@@ -224,8 +292,7 @@ func computeStats() Stats {
 		productSales[s.ProductID] += s.Quantity
 		customerSales[s.CustomerID] += s.Total
 	}
-	topProductID := 0
-	maxQty := 0
+	topProductID, maxQty := 0, 0
 	for pid, qty := range productSales {
 		if qty > maxQty {
 			maxQty = qty
@@ -265,6 +332,8 @@ func main() {
 	mux.HandleFunc("/api/customers", handleCustomers)
 	mux.HandleFunc("/api/stats", handleStats)
 	mux.HandleFunc("/mcp", mcpHandler)
+	mux.HandleFunc("/mcp/message", mcpPostHandler)
+	mux.HandleFunc("/mcp/message/", mcpPostHandler)
 
 	handler := corsMiddleware(mux)
 	handler = apiKeyMiddleware(handler)
@@ -277,7 +346,7 @@ func main() {
 	addr := fmt.Sprintf(":%s", port)
 	log.Printf("Lucky Sphere API running on http://localhost%s", addr)
 	log.Printf("  REST: http://localhost%s/api/sales", addr)
-	log.Printf("  MCP:  http://localhost%s/mcp", addr)
+	log.Printf("  MCP SSE: http://localhost%s/mcp", addr)
 	log.Fatal(http.ListenAndServe(addr, handler))
 }
 
