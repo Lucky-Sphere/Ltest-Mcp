@@ -119,6 +119,10 @@ func mcpSSEHandler(w http.ResponseWriter, r *http.Request) {
 	defer unregisterSession(sess.ID)
 
 	endpoint := fmt.Sprintf("/mcp/message?id=%s", sess.ID)
+	// Preserve API key from initial GET so POSTs include it
+	if ak := r.URL.Query().Get("api_key"); ak != "" {
+		endpoint += "&api_key=" + ak
+	}
 	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", endpoint)
 	flusher.Flush()
 
@@ -137,6 +141,14 @@ func mcpSSEHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func mcpPostHandler(w http.ResponseWriter, r *http.Request) {
+	if !checkMCPAuth(r) {
+		writeJSON(w, http.StatusOK, MCPResponse{
+			JSONRPC: "2.0",
+			ID:      nil,
+			Error:   &MCPError{Code: -32001, Message: " unauthorized: provide X-API-Key header or api_key query param"},
+		})
+		return
+	}
 	var req MCPRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, MCPResponse{
@@ -157,7 +169,11 @@ func mcpPostHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := handleMCPMethod(req)
-	writeJSON(w, http.StatusOK, resp)
+	if resp.JSONRPC != "" {
+		writeJSON(w, http.StatusOK, resp)
+	} else {
+		w.WriteHeader(http.StatusAccepted)
+	}
 
 	sessID := r.URL.Query().Get("id")
 	if sessID != "" {
@@ -173,6 +189,26 @@ func mcpPostHandler(w http.ResponseWriter, r *http.Request) {
 
 func handleMCPMethod(req MCPRequest) MCPResponse {
 	switch req.Method {
+	case "initialize":
+		return MCPResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo": map[string]string{
+					"name":    "luckysphere",
+					"version": "1.0.0",
+				},
+			},
+		}
+
+	case "notifications/initialized":
+		return MCPResponse{} // no response for notifications
+
+	case "ping":
+		return MCPResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+
 	case "tools/list":
 		tools := []MCPTool{
 			{
@@ -238,7 +274,7 @@ func handleMCPMethod(req MCPRequest) MCPResponse {
 			for i, s := range sales {
 				details[i] = getSaleDetail(s)
 			}
-			result = map[string]any{"sales": details}
+			result = mcpTextResult(details)
 
 		case "get_sale":
 			var args struct{ ID int `json:"id"` }
@@ -246,29 +282,29 @@ func handleMCPMethod(req MCPRequest) MCPResponse {
 			found := false
 			for _, s := range sales {
 				if s.ID == args.ID {
-					result = map[string]any{"sale": getSaleDetail(s)}
+					result = mcpTextResult(getSaleDetail(s))
 					found = true
 					break
 				}
 			}
 			if !found {
-				result = map[string]any{"error": fmt.Sprintf("sale %d not found", args.ID)}
+				result = mcpTextResult(map[string]string{"error": fmt.Sprintf("sale %d not found", args.ID)})
 			}
 
 		case "get_products":
-			result = map[string]any{"products": products}
+			result = mcpTextResult(products)
 
 		case "get_customers":
-			result = map[string]any{"customers": customers}
+			result = mcpTextResult(customers)
 
 		case "get_stats":
-			result = map[string]any{"stats": computeStats()}
+			result = mcpTextResult(computeStats())
 
 		case "create_sale":
 			s := Sale{ID: len(sales) + 1, Date: time.Now()}
 			json.Unmarshal(params.Arguments, &s)
 			sales = append(sales, s)
-			result = map[string]any{"sale": getSaleDetail(s)}
+			result = mcpTextResult(getSaleDetail(s))
 
 		default:
 			return MCPResponse{JSONRPC: "2.0", ID: req.ID, Error: &MCPError{Code: -32601, Message: fmt.Sprintf("Tool '%s' not found", params.Name)}}
@@ -280,10 +316,16 @@ func handleMCPMethod(req MCPRequest) MCPResponse {
 	}
 }
 
-func computeStats() Stats {
-	if len(sales) == 0 {
-		return Stats{}
+func mcpTextResult(data any) map[string]any {
+	b, _ := json.Marshal(data)
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": string(b)},
+		},
 	}
+}
+
+func computeStats() Stats {
 	var totalRevenue float64
 	productSales := make(map[int]int)
 	customerSales := make(map[int]float64)
@@ -365,7 +407,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 func apiKeyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/mcp") {
+		if strings.HasPrefix(r.URL.Path, "/mcp") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -384,4 +426,13 @@ func apiKeyMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func checkMCPAuth(r *http.Request) bool {
+	key := r.Header.Get("X-API-Key")
+	if key == "" {
+		key = r.URL.Query().Get("api_key")
+	}
+	expected := os.Getenv("API_KEY")
+	return expected != "" && key == expected
 }
