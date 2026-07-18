@@ -87,6 +87,14 @@ func getSession(id string) *SSESession {
 
 func mcpHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
+		if !checkMCPAuth(r) {
+			writeJSON(w, http.StatusOK, MCPResponse{
+				JSONRPC: "2.0",
+				ID:      nil,
+				Error:   &MCPError{Code: -32001, Message: "unauthorized: provide api_key query param or X-API-Key header"},
+			})
+			return
+		}
 		mcpSSEHandler(w, r)
 		return
 	}
@@ -119,7 +127,6 @@ func mcpSSEHandler(w http.ResponseWriter, r *http.Request) {
 	defer unregisterSession(sess.ID)
 
 	endpoint := fmt.Sprintf("/mcp/message?id=%s", sess.ID)
-	// Preserve API key from initial GET so POSTs include it
 	if ak := r.URL.Query().Get("api_key"); ak != "" {
 		endpoint += "&api_key=" + ak
 	}
@@ -145,7 +152,7 @@ func mcpPostHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, MCPResponse{
 			JSONRPC: "2.0",
 			ID:      nil,
-			Error:   &MCPError{Code: -32001, Message: " unauthorized: provide X-API-Key header or api_key query param"},
+			Error:   &MCPError{Code: -32001, Message: "unauthorized: provide api_key query param or X-API-Key header"},
 		})
 		return
 	}
