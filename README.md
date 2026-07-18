@@ -15,65 +15,49 @@ Dummy sales data API with REST and MCP (Model Context Protocol) endpoints. Built
 | GET | `/api/customers` | List all customers |
 | GET | `/api/stats` | Sales statistics |
 
-### MCP
+### MCP (SSE Transport)
 
-`POST /mcp` — JSON-RPC 2.0 endpoint for AI agent integration.
+`http://host:8080/mcp` — MCP server with SSE transport for AI agent integration.
 
 **Tools:** `get_sales`, `get_sale`, `get_products`, `get_customers`, `get_stats`, `create_sale`
 
 ## Authentication
 
-The `/mcp` endpoint requires an API key. Set the `API_KEY` environment variable and pass it as the `X-API-Key` header:
+Set the `API_KEY` environment variable. Pass it as the `X-API-Key` header or `api_key` query parameter.
 
-```
-X-API-Key: your-secret-key
-```
-
-Or as a query parameter:
-
-```
-POST /mcp?api_key=your-secret-key
-```
-
-REST endpoints are open (no auth required) for development use.
+MCP POST requests require auth. SSE GET can pass the key as `?api_key=` in the URL.
 
 ## Quick Start
 
 ```bash
-# Set your API key
 export API_KEY=my-secret-key
-
-# Run the server
 go run .
-
-# or build and run
-go build -o luckysphere-api .
-./luckysphere-api
 ```
 
-Default port is `8080`. Override with the `PORT` environment variable.
+Default port is `8080`. Override with `PORT`.
 
-## Example MCP Usage
+## Connecting with LM Studio
+
+Use a tool-capable model (Qwen 3.5, Llama 3.x). In LM Studio's **Program > Integrations > Edit mcp.json**:
 
 ```json
-// List tools
 {
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/list"
-}
-
-// Call a tool
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "method": "tools/call",
-  "params": {
-    "name": "get_stats",
-    "arguments": {}
+  "mcpServers": {
+    "luckysphere": {
+      "url": "http://172.21.244.193:8080/mcp?api_key=my-secret-key"
+    }
   }
 }
 ```
+
+> **WSL note:** If the server runs in WSL and LM Studio on Windows, use the WSL IP (`hostname -I`) instead of `localhost`.
+
+Once connected, ask the model:
+- *"List all sales"*
+- *"Show me our products"*
+- *"What are the sales stats?"*
+- *"Give me details on sale #5"*
+- *"Add a new sale"*
 
 ## Seed Data
 
