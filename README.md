@@ -23,9 +23,14 @@ Dummy sales data API with REST and MCP (Model Context Protocol) endpoints. Built
 
 ## Authentication
 
-Set the `API_KEY` environment variable. Pass it as the `X-API-Key` header or `api_key` query parameter.
+Set the `API_KEY` environment variable. All MCP endpoints require auth.
 
-MCP POST requests require auth. SSE GET can pass the key as `?api_key=` in the URL.
+Accepted credential formats:
+- `Authorization: Bearer <token>` header (used by LM Studio's **access token** field)
+- `X-API-Key: <token>` header
+- `?api_key=<token>` query parameter
+
+REST endpoints are open (no auth required) for development use.
 
 ## Quick Start
 
@@ -38,13 +43,23 @@ Default port is `8080`. Override with `PORT`.
 
 ## Connecting with LM Studio
 
-Use a tool-capable model (Qwen 3.5, Llama 3.x). In LM Studio's **Program > Integrations > Edit mcp.json**:
+Use a tool-capable model (Qwen 3.5, Llama 3.x). Add an MCP server in **Settings > Integrations**:
+
+| Field | Value |
+|-------|-------|
+| URL | `http://<host>:8080/mcp` |
+| Access Token | `your-secret-key` |
+
+Or manually in `mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "luckysphere": {
-      "url": "http://172.21.244.193:8080/mcp?api_key=my-secret-key"
+      "url": "http://172.21.244.193:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer my-secret-key"
+      }
     }
   }
 }
